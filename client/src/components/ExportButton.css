@@ -1,0 +1,128 @@
+/* ExportButton Component Styles
+   Following DESIGN.md: Grand finale feel, spell-casting aesthetic */
+
+.export-button-wrapper {
+  position: relative;
+  display: inline-block;
+}
+
+.export-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4) var(--space-6);
+  min-width: 220px;
+  background: linear-gradient(135deg, var(--color-amethyst), var(--color-amethyst-dim));
+  color: var(--color-starlight);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  border: none;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  box-shadow: var(--shadow-md);
+  transition: box-shadow var(--duration-fast) var(--ease-out),
+              background var(--duration-fast) var(--ease-out);
+  position: relative;
+  overflow: hidden;
+}
+
+.export-button::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -100%;
+  width: 200%;
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.1),
+    transparent
+  );
+  transition: transform 0.5s ease;
+}
+
+.export-button:hover:not(:disabled)::before {
+  transform: translateX(100%);
+}
+
+.export-button:hover:not(:disabled) {
+  box-shadow: var(--shadow-glow);
+}
+
+.export-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Loading state */
+.export-button--loading {
+  background: linear-gradient(
+    90deg,
+    var(--color-amethyst-dim),
+    var(--color-amethyst),
+    var(--color-amethyst-glow),
+    var(--color-amethyst)
+  );
+  background-size: 300% 100%;
+  animation: loadingGradient 2s ease infinite;
+}
+
+@keyframes loadingGradient {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+/* Success state */
+.export-button--success {
+  background: linear-gradient(135deg, var(--color-gold-dim), var(--color-gold));
+  box-shadow: var(--shadow-gold);
+}
+
+/* Button content */
+.button-content {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.button-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.button-spinner {
+  width: 20px;
+  height: 20px;
+}
+
+/* Confetti */
+.confetti-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 10;
+}
+
+.confetti-particle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  top: 50%;
+}
+
+/* Responsive */
+@media (max-width: 640px) {
+  .export-button {
+    min-width: 180px;
+    padding: var(--space-3) var(--space-5);
+    font-size: var(--text-sm);
+  }
+}

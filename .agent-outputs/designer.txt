@@ -1,0 +1,89 @@
+DESIGNER OUTPUT - PDF Tarot Reader
+===================================
+
+COMPLETED DELIVERABLES:
+
+1. DESIGN.md - Comprehensive design system documentation
+   - Color palette (dark theme with amethyst accents)
+   - Typography scale (Cinzel for display, Inter for body)
+   - Spacing system (8px base grid)
+   - Shadow/elevation tokens
+   - Animation timing tokens (aligned with architecture)
+   - Component specifications (TarotCard, Dropzone, AuraBadge, ExportButton)
+   - Layout patterns for UploadView and ReadingView
+   - State definitions (hover, loading, error, success)
+   - Accessibility notes
+   - Design-Architecture alignment table
+
+2. src/styles/variables.css - CSS custom properties
+   - All design tokens as CSS variables
+   - Responsive breakpoint adjustments
+   - Reduced motion support
+   - Ready for import in main stylesheet
+
+
+DESIGN PHILOSOPHY:
+------------------
+"Mystical meets Minimal" - The visual language balances tarot's esoteric
+charm with modern software clarity. Generous whitespace lets the magic
+breathe. Every animation communicates state.
+
+
+KEY DESIGN DECISIONS:
+---------------------
+
+1. DARK THEME FOUNDATION
+   - Primary background: #0a0a0f (void)
+   - Creates intimate, mystical atmosphere
+   - Purple/amethyst accents feel magical without being garish
+   - Gold for success states (premium feel)
+
+2. TAROT CARD COMPONENT
+   - 180x280px proportions (real tarot ratio)
+   - Flip animation: 600ms spring for satisfying reveal
+   - Subtle purple border glow on hover
+   - Cards feel like physical objects
+
+3. ANIMATION TIMING
+   - Fast (120ms): Micro-interactions (hover, focus)
+   - Normal (240ms): Standard transitions
+   - Slow (500ms): Emphasis animations
+   - Flip (600ms): Card reveal
+   - Values mirror lib/animations.js for JS/CSS consistency
+
+4. TWO-STEP VISUAL FLOW
+   - UploadView: Centered dropzone, minimal distraction
+   - ReadingView: Card spread layout, summary, prominent export
+   - Supports architecture's analyze/render separation
+
+5. AURA BADGES
+   - Each aura type has signature color
+   - Small pills with icon + text
+   - Adds personality without overwhelming
+
+
+DESIGN-ARCHITECTURE ALIGNMENT:
+------------------------------
+| Architecture Decision     | Design Support                         |
+|---------------------------|----------------------------------------|
+| Two endpoints             | Clear visual separation between views  |
+| Stateless operation       | No "saved" states to design            |
+| Fast analyze (~500ms)     | Quick card flip feels responsive       |
+| Slower render (~2s)       | Export button has loading animation    |
+| Memory-only files         | No file management UI needed           |
+| Animation tokens          | CSS vars mirror JS constants           |
+
+
+NEXT STEPS FOR IMPLEMENTATION:
+------------------------------
+- Import variables.css at app root
+- Create base.css with global resets
+- Build TarotCard component first (hero element)
+- Implement Framer Motion variants matching CSS timing tokens
+- Consider Google Fonts CDN for Cinzel + Inter
+
+
+FILES CREATED:
+--------------
+- /home/aidevshop/ai-dev-shop-projects/proj_3ryg0o_1765949631448/DESIGN.md
+- /home/aidevshop/ai-dev-shop-projects/proj_3ryg0o_1765949631448/src/styles/variables.css

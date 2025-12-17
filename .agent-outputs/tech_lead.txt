@@ -1,0 +1,38 @@
+🏗️ Technical Architecture Complete
+
+Created ARCHITECTURE.md with a deliberately minimal design for this MVP.
+
+## Key Decisions
+
+**Stateless by default.** No database, no file storage, no cleanup jobs. PDFs exist only in memory during request lifecycle. This is the right call for an app that transforms files without needing to remember anything.
+
+**Two endpoints, not one.** POST /api/analyze returns the reading JSON. POST /api/render produces the merged PDF. Separating these keeps analyze fast (~500ms) while render can take its time (~2s). Users get immediate gratification seeing their reading before committing to export.
+
+**No LLM for MVP.** The brief mentions "rules or call an LLM" for card generation. I'm going with rules. A curated pool of ~30 cards per position (past/present/future) with keyword-influenced selection. The writing can be genuinely funny if we craft it well. LLM adds latency, cost, and unpredictability. Easy to add later if the canned text gets stale.
+
+**Memory limits baked in.** 10MB max file size, 5 pages parsed max. This isn't arbitrary - it prevents abuse and keeps the serverless profile clean.
+
+**Single container deployment.** Express serves both the Vite build and the API. No CDN, no separate frontend hosting. One thing to deploy, one thing to monitor.
+
+## What This Architecture Supports
+
+- Fast iteration: minimal moving parts
+- Clean user flow: upload → instant reading → export when ready
+- Deployment simplicity: works on Railway, Render, Fly without configuration
+- Cost efficiency: no persistent storage bills
+
+## What I'm Explicitly Not Building
+
+- User accounts (not in brief)
+- PDF storage (not needed)
+- LLM integration (post-MVP)
+- Mobile app (responsive web is fine)
+- Fancy DevOps (single container, done)
+
+## Note on PM's Plan
+
+PROJECT_PLAN.md didn't exist when I started. I built the architecture directly from the client brief, which was comprehensive. If the PM plan conflicts with any decisions here, we can reconcile - but the technical approach is sound for an MVP.
+
+The folder structure matches what the brief specified. The animation architecture uses consistent timing tokens. The API design is clean and predictable.
+
+Ready for implementation.

@@ -1,0 +1,1318 @@
+⚙️ Backend Data Layer - PDF Tarot Reader
+
+## Integration Overview
+
+This data layer provides all utilities and hooks that Jordan's frontend components
+will consume. Every hook is designed for defensive operation with comprehensive
+error handling, loading states, and data validation.
+
+---
+
+## 1. API Client Module
+
+File: `client/src/api/client.js`
+
+```javascript
+/**
+ * API Client for PDF Tarot Reader
+ *
+ * Handles all communication with the backend.
+ * Designed for stateless operation - no caching, no persistence.
+ *
+ * IMPORTANT: All file buffers are discarded server-side after each request.
+ * The client must retain the original file if re-submission is needed.
+ */
+
+const API_BASE = import.meta.env.VITE_API_URL || '/api';
+
+// Maximum file size in bytes (10MB as per ARCHITECTURE.md)
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
+// Allowed MIME types - check both extension AND magic bytes server-side
+const ALLOWED_MIME_TYPES = ['application/pdf'];
+
+/**
+ * Custom error class for API errors with structured data
+ */
+export class ApiError extends Error {
+  constructor(message, status, code = null, details = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+
+    // Preserve stack trace in V8 environments
+    if (Error.captureStackTrace) {
+      Error.captureStackTrace(this, ApiError);
+    }
+  }
+
+  /**
+   * Returns user-friendly message based on error type
+   */
+  getUserMessage() {
+    switch (this.status) {
+      case 400:
+        return 'Invalid file format. Please upload a valid PDF.';
+      case 413:
+        return `File too large. Maximum size is ${MAX_FILE_SIZE / 1024 / 1024}MB.`;
+      case 422:
+        return 'Could not read this PDF. It may be corrupted or encrypted.';
+      case 429:
+        return 'Too many requests. Please wait a moment and try again.';
+      case 500:
+        return 'Server error. Please try again or contact support.';
+      default:
+        return this.message || 'An unexpected error occurred.';
+    }
+  }
+}
+
+/**
+ * Validates file before upload attempt
+ * Catches issues early to avoid wasted bandwidth
+ *
+ * @param {File} file - File object from input or dropzone
+ * @returns {{ valid: boolean, error?: string }}
+ */
+export function validateFile(file) {
+  if (!file) {
+    return { valid: false, error: 'No file provided' };
+  }
+
+  if (!file.name) {
+    return { valid: false, error: 'Invalid file object' };
+  }
+
+  // Check extension first (fast)
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  if (extension !== 'pdf') {
+    return { valid: false, error: 'Only PDF files are accepted' };
+  }
+
+  // Check MIME type (can be spoofed, but catches accidents)
+  if (!ALLOWED_MIME_TYPES.includes(file.type)) {
+    return { valid: false, error: 'Invalid file type. Please upload a PDF.' };
+  }
+
+  // Check size
+  if (file.size > MAX_FILE_SIZE) {
+    const sizeMB = (file.size / 1024 / 1024).toFixed(1);
+    return {
+      valid: false,
+      error: `File is ${sizeMB}MB. Maximum allowed is 10MB.`
+    };
+  }
+
+  // Check for zero-byte files
+  if (file.size === 0) {
+    return { valid: false, error: 'File is empty' };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Analyzes a PDF and returns tarot reading data
+ *
+ * @param {File} file - PDF file to analyze
+ * @param {Object} options - Optional configuration
+ * @param {AbortSignal} options.signal - AbortController signal for cancellation
+ * @param {function} options.onProgress - Progress callback (0-100)
+ * @returns {Promise<AnalysisResult>}
+ *
+ * @typedef {Object} AnalysisResult
+ * @property {string} title - Extracted or inferred document title
+ * @property {string[]} keywords - Top extracted keywords
+ * @property {string} aura - Assigned aura label (e.g., "Deadline Phantom")
+ * @property {Card[]} cards - Array of 3 tarot cards
+ *
+ * @typedef {Object} Card
+ * @property {'past'|'present'|'future'} position - Card position
+ * @property {string} name - Card name (e.g., "The Overdue Invoice")
+ * @property {string} meaning - Card interpretation text
+ */
+export async function analyzePdf(file, options = {}) {
+  const { signal, onProgress } = options;
+
+  // Pre-flight validation
+  const validation = validateFile(file);
+  if (!validation.valid) {
+    throw new ApiError(validation.error, 400, 'VALIDATION_ERROR');
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+
+  // Notify start
+  onProgress?.(0);
+
+  try {
+    const response = await fetch(`${API_BASE}/analyze`, {
+      method: 'POST',
+      body: formData,
+      signal,
+    });
+
+    // Notify upload complete, processing started
+    onProgress?.(50);
+
+    if (!response.ok) {
+      const errorData = await parseErrorResponse(response);
+      throw new ApiError(
+        errorData.message || 'Analysis failed',
+        response.status,
+        errorData.code,
+        errorData.details
+      );
+    }
+
+    const data = await response.json();
+
+    // Validate response shape (defensive)
+    if (!isValidAnalysisResult(data)) {
+      throw new ApiError(
+        'Invalid response from server',
+        500,
+        'INVALID_RESPONSE'
+      );
+    }
+
+    onProgress?.(100);
+    return data;
+
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new ApiError('Request was cancelled', 0, 'ABORTED');
+    }
+    if (error instanceof ApiError) {
+      throw error;
+    }
+    // Network or other errors
+    throw new ApiError(
+      'Network error. Please check your connection.',
+      0,
+      'NETWORK_ERROR',
+      { originalError: error.message }
+    );
+  }
+}
+
+/**
+ * Renders a PDF with tarot cover page prepended
+ *
+ * @param {File} file - Original PDF file
+ * @param {AnalysisResult} analysis - Analysis result from analyzePdf
+ * @param {Object} options - Optional configuration
+ * @param {AbortSignal} options.signal - AbortController signal
+ * @param {function} options.onProgress - Progress callback (0-100)
+ * @returns {Promise<Blob>} - The merged PDF as a Blob
+ */
+export async function renderPdf(file, analysis, options = {}) {
+  const { signal, onProgress } = options;
+
+  // Validate inputs
+  const validation = validateFile(file);
+  if (!validation.valid) {
+    throw new ApiError(validation.error, 400, 'VALIDATION_ERROR');
+  }
+
+  if (!isValidAnalysisResult(analysis)) {
+    throw new ApiError(
+      'Invalid analysis data',
+      400,
+      'INVALID_ANALYSIS'
+    );
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+  // CRITICAL: Stringify analysis - server expects JSON string, not object
+  formData.append('analysis', JSON.stringify(analysis));
+
+  onProgress?.(0);
+
+  try {
+    const response = await fetch(`${API_BASE}/render`, {
+      method: 'POST',
+      body: formData,
+      signal,
+    });
+
+    onProgress?.(50);
+
+    if (!response.ok) {
+      const errorData = await parseErrorResponse(response);
+      throw new ApiError(
+        errorData.message || 'Render failed',
+        response.status,
+        errorData.code,
+        errorData.details
+      );
+    }
+
+    // Response should be application/pdf blob
+    const contentType = response.headers.get('content-type');
+    if (!contentType?.includes('application/pdf')) {
+      throw new ApiError(
+        'Server returned invalid content type',
+        500,
+        'INVALID_CONTENT_TYPE'
+      );
+    }
+
+    const blob = await response.blob();
+
+    // Sanity check - PDF should be larger than original (has cover page)
+    if (blob.size < file.size) {
+      console.warn('Warning: Rendered PDF is smaller than original');
+    }
+
+    onProgress?.(100);
+    return blob;
+
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new ApiError('Request was cancelled', 0, 'ABORTED');
+    }
+    if (error instanceof ApiError) {
+      throw error;
+    }
+    throw new ApiError(
+      'Network error during render',
+      0,
+      'NETWORK_ERROR',
+      { originalError: error.message }
+    );
+  }
+}
+
+/**
+ * Triggers download of a blob as a file
+ *
+ * @param {Blob} blob - File blob to download
+ * @param {string} filename - Suggested filename
+ */
+export function downloadBlob(blob, filename) {
+  // Validate inputs
+  if (!(blob instanceof Blob)) {
+    throw new Error('Invalid blob provided for download');
+  }
+
+  if (!filename || typeof filename !== 'string') {
+    filename = 'tarot-reading.pdf';
+  }
+
+  // Ensure .pdf extension
+  if (!filename.toLowerCase().endsWith('.pdf')) {
+    filename += '.pdf';
+  }
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+
+  // Required for Firefox
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+
+  // Clean up object URL after download starts
+  // Small delay ensures download initiates
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Generates a filename for the exported PDF
+ *
+ * @param {string} originalName - Original PDF filename
+ * @returns {string} New filename with tarot prefix
+ */
+export function generateExportFilename(originalName) {
+  if (!originalName || typeof originalName !== 'string') {
+    return 'tarot-reading.pdf';
+  }
+
+  // Remove .pdf extension if present
+  const baseName = originalName.replace(/\.pdf$/i, '');
+
+  // Sanitize filename - remove problematic characters
+  const sanitized = baseName
+    .replace(/[<>:"/\\|?*]/g, '')
+    .trim()
+    .slice(0, 100); // Reasonable length limit
+
+  if (!sanitized) {
+    return 'tarot-reading.pdf';
+  }
+
+  return `tarot-${sanitized}.pdf`;
+}
+
+// === Internal Helpers ===
+
+/**
+ * Validates the shape of an analysis result
+ * @param {any} data
+ * @returns {boolean}
+ */
+function isValidAnalysisResult(data) {
+  if (!data || typeof data !== 'object') return false;
+
+  // Required fields
+  if (typeof data.title !== 'string') return false;
+  if (!Array.isArray(data.keywords)) return false;
+  if (typeof data.aura !== 'string') return false;
+  if (!Array.isArray(data.cards)) return false;
+
+  // Must have exactly 3 cards
+  if (data.cards.length !== 3) return false;
+
+  // Validate each card
+  const validPositions = ['past', 'present', 'future'];
+  const positions = new Set();
+
+  for (const card of data.cards) {
+    if (typeof card.position !== 'string') return false;
+    if (typeof card.name !== 'string') return false;
+    if (typeof card.meaning !== 'string') return false;
+    if (!validPositions.includes(card.position)) return false;
+    positions.add(card.position);
+  }
+
+  // Must have all three positions
+  if (positions.size !== 3) return false;
+
+  return true;
+}
+
+/**
+ * Parses error response body safely
+ * @param {Response} response
+ * @returns {Promise<Object>}
+ */
+async function parseErrorResponse(response) {
+  try {
+    const text = await response.text();
+    return JSON.parse(text);
+  } catch {
+    return { message: `HTTP ${response.status}`, code: 'UNKNOWN' };
+  }
+}
+
+// Export constants for use elsewhere
+export const API_CONFIG = {
+  MAX_FILE_SIZE,
+  ALLOWED_MIME_TYPES,
+  BASE_URL: API_BASE,
+};
+```
+
+---
+
+## 2. Custom React Hooks
+
+File: `client/src/hooks/usePdfAnalysis.js`
+
+```javascript
+/**
+ * usePdfAnalysis Hook
+ *
+ * Manages the complete lifecycle of PDF analysis.
+ * Integrates with Jordan's UploadView and ReadingView components.
+ *
+ * Features:
+ * - Automatic request cancellation on unmount
+ * - Progress tracking for UI feedback
+ * - Error state management with user-friendly messages
+ * - Retry capability
+ */
+
+import { useState, useCallback, useRef, useEffect } from 'react';
+import { analyzePdf, ApiError } from '../api/client';
+
+/**
+ * @typedef {Object} UsePdfAnalysisState
+ * @property {'idle'|'uploading'|'analyzing'|'success'|'error'} status
+ * @property {number} progress - 0-100
+ * @property {AnalysisResult|null} data
+ * @property {ApiError|null} error
+ * @property {File|null} file - The analyzed file (retained for render step)
+ */
+
+/**
+ * @typedef {Object} UsePdfAnalysisActions
+ * @property {function(File): Promise<void>} analyze
+ * @property {function(): void} reset
+ * @property {function(): void} retry
+ * @property {function(): void} cancel
+ */
+
+/**
+ * Hook for PDF analysis workflow
+ * @returns {[UsePdfAnalysisState, UsePdfAnalysisActions]}
+ */
+export function usePdfAnalysis() {
+  const [status, setStatus] = useState('idle');
+  const [progress, setProgress] = useState(0);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [file, setFile] = useState(null);
+
+  // AbortController ref for request cancellation
+  const abortControllerRef = useRef(null);
+
+  // Track if component is mounted (prevent state updates after unmount)
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      // Cancel any in-flight requests on unmount
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  /**
+   * Analyze a PDF file
+   */
+  const analyze = useCallback(async (pdfFile) => {
+    // Cancel any existing request
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = new AbortController();
+
+    // Reset state
+    setStatus('uploading');
+    setProgress(0);
+    setData(null);
+    setError(null);
+    setFile(pdfFile);
+
+    try {
+      const result = await analyzePdf(pdfFile, {
+        signal: abortControllerRef.current.signal,
+        onProgress: (p) => {
+          if (!isMountedRef.current) return;
+          setProgress(p);
+          if (p > 50) setStatus('analyzing');
+        },
+      });
+
+      if (!isMountedRef.current) return;
+
+      setData(result);
+      setStatus('success');
+      setProgress(100);
+
+    } catch (err) {
+      if (!isMountedRef.current) return;
+
+      // Don't set error state for intentional cancellation
+      if (err.code === 'ABORTED') {
+        setStatus('idle');
+        return;
+      }
+
+      setError(err instanceof ApiError ? err : new ApiError(err.message, 0));
+      setStatus('error');
+    }
+  }, []);
+
+  /**
+   * Reset to initial state
+   */
+  const reset = useCallback(() => {
+    abortControllerRef.current?.abort();
+    setStatus('idle');
+    setProgress(0);
+    setData(null);
+    setError(null);
+    setFile(null);
+  }, []);
+
+  /**
+   * Retry the last analysis
+   */
+  const retry = useCallback(() => {
+    if (file) {
+      analyze(file);
+    }
+  }, [file, analyze]);
+
+  /**
+   * Cancel in-progress request
+   */
+  const cancel = useCallback(() => {
+    abortControllerRef.current?.abort();
+    setStatus('idle');
+    setProgress(0);
+  }, []);
+
+  const state = { status, progress, data, error, file };
+  const actions = { analyze, reset, retry, cancel };
+
+  return [state, actions];
+}
+
+export default usePdfAnalysis;
+```
+
+---
+
+File: `client/src/hooks/usePdfRender.js`
+
+```javascript
+/**
+ * usePdfRender Hook
+ *
+ * Manages PDF rendering with tarot cover page.
+ * Works with analysis data from usePdfAnalysis.
+ *
+ * Integrates with Jordan's ExportButton component.
+ */
+
+import { useState, useCallback, useRef, useEffect } from 'react';
+import { renderPdf, downloadBlob, generateExportFilename, ApiError } from '../api/client';
+
+/**
+ * @typedef {Object} UsePdfRenderState
+ * @property {'idle'|'rendering'|'success'|'error'} status
+ * @property {number} progress - 0-100
+ * @property {ApiError|null} error
+ */
+
+/**
+ * Hook for PDF render and export workflow
+ * @returns {[UsePdfRenderState, Object]}
+ */
+export function usePdfRender() {
+  const [status, setStatus] = useState('idle');
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState(null);
+
+  const abortControllerRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  // Store last successful blob for re-download
+  const lastBlobRef = useRef(null);
+  const lastFilenameRef = useRef(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+      // Clean up blob URL if exists
+      if (lastBlobRef.current) {
+        URL.revokeObjectURL(lastBlobRef.current);
+      }
+    };
+  }, []);
+
+  /**
+   * Render and download PDF
+   * @param {File} file - Original PDF file
+   * @param {AnalysisResult} analysis - Analysis data
+   */
+  const render = useCallback(async (file, analysis) => {
+    if (!file || !analysis) {
+      setError(new ApiError('Missing file or analysis data', 400));
+      setStatus('error');
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = new AbortController();
+
+    setStatus('rendering');
+    setProgress(0);
+    setError(null);
+
+    try {
+      const blob = await renderPdf(file, analysis, {
+        signal: abortControllerRef.current.signal,
+        onProgress: (p) => {
+          if (isMountedRef.current) setProgress(p);
+        },
+      });
+
+      if (!isMountedRef.current) return;
+
+      // Store for potential re-download
+      lastBlobRef.current = blob;
+      lastFilenameRef.current = generateExportFilename(file.name);
+
+      // Trigger download
+      downloadBlob(blob, lastFilenameRef.current);
+
+      setStatus('success');
+      setProgress(100);
+
+    } catch (err) {
+      if (!isMountedRef.current) return;
+
+      if (err.code === 'ABORTED') {
+        setStatus('idle');
+        return;
+      }
+
+      setError(err instanceof ApiError ? err : new ApiError(err.message, 0));
+      setStatus('error');
+    }
+  }, []);
+
+  /**
+   * Re-download the last rendered PDF (if available)
+   */
+  const redownload = useCallback(() => {
+    if (lastBlobRef.current && lastFilenameRef.current) {
+      downloadBlob(lastBlobRef.current, lastFilenameRef.current);
+    }
+  }, []);
+
+  /**
+   * Reset state
+   */
+  const reset = useCallback(() => {
+    abortControllerRef.current?.abort();
+    setStatus('idle');
+    setProgress(0);
+    setError(null);
+  }, []);
+
+  /**
+   * Cancel in-progress render
+   */
+  const cancel = useCallback(() => {
+    abortControllerRef.current?.abort();
+    setStatus('idle');
+    setProgress(0);
+  }, []);
+
+  const state = { status, progress, error };
+  const actions = { render, redownload, reset, cancel };
+
+  return [state, actions];
+}
+
+export default usePdfRender;
+```
+
+---
+
+File: `client/src/hooks/usePdfPreview.js`
+
+```javascript
+/**
+ * usePdfPreview Hook
+ *
+ * Generates thumbnail previews using pdfjs-dist.
+ * Integrates with Jordan's PreviewStrip component.
+ *
+ * Memory-conscious: cleans up canvases and object URLs.
+ */
+
+import { useState, useCallback, useRef, useEffect } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+
+// Set worker source (must be configured in Vite config or index.html)
+pdfjsLib.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
+
+// Default thumbnail dimensions
+const DEFAULT_SCALE = 0.3;
+const MAX_THUMBNAILS = 5;
+
+/**
+ * @typedef {Object} ThumbnailData
+ * @property {number} pageNumber
+ * @property {string} dataUrl - Base64 data URL
+ * @property {number} width
+ * @property {number} height
+ */
+
+/**
+ * Hook for generating PDF thumbnails
+ * @param {Object} options
+ * @param {number} options.scale - Render scale (default 0.3)
+ * @param {number} options.maxPages - Max thumbnails to generate (default 5)
+ * @returns {Object}
+ */
+export function usePdfPreview(options = {}) {
+  const { scale = DEFAULT_SCALE, maxPages = MAX_THUMBNAILS } = options;
+
+  const [thumbnails, setThumbnails] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [pageCount, setPageCount] = useState(0);
+
+  // Track PDF document for cleanup
+  const pdfDocRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      // Cleanup PDF document
+      pdfDocRef.current?.destroy();
+    };
+  }, []);
+
+  /**
+   * Generate thumbnails from a PDF file
+   * @param {File} file
+   */
+  const generateThumbnails = useCallback(async (file) => {
+    if (!file) return;
+
+    setLoading(true);
+    setError(null);
+    setThumbnails([]);
+
+    // Cleanup previous document
+    pdfDocRef.current?.destroy();
+
+    try {
+      // Read file as ArrayBuffer
+      const arrayBuffer = await file.arrayBuffer();
+
+      // Load PDF document
+      const pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      pdfDocRef.current = pdfDoc;
+
+      if (!isMountedRef.current) return;
+
+      setPageCount(pdfDoc.numPages);
+
+      const pagesToRender = Math.min(pdfDoc.numPages, maxPages);
+      const newThumbnails = [];
+
+      for (let i = 1; i <= pagesToRender; i++) {
+        if (!isMountedRef.current) break;
+
+        const page = await pdfDoc.getPage(i);
+        const viewport = page.getViewport({ scale });
+
+        // Create offscreen canvas
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+
+        // Render page
+        await page.render({
+          canvasContext: context,
+          viewport,
+        }).promise;
+
+        // Convert to data URL
+        const dataUrl = canvas.toDataURL('image/png', 0.8);
+
+        newThumbnails.push({
+          pageNumber: i,
+          dataUrl,
+          width: viewport.width,
+          height: viewport.height,
+        });
+
+        // Update thumbnails incrementally for better UX
+        if (isMountedRef.current) {
+          setThumbnails([...newThumbnails]);
+        }
+      }
+
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
+
+    } catch (err) {
+      if (!isMountedRef.current) return;
+
+      console.error('PDF preview error:', err);
+      setError(err.message || 'Failed to generate previews');
+      setLoading(false);
+    }
+  }, [scale, maxPages]);
+
+  /**
+   * Clear thumbnails and release resources
+   */
+  const clear = useCallback(() => {
+    pdfDocRef.current?.destroy();
+    pdfDocRef.current = null;
+    setThumbnails([]);
+    setPageCount(0);
+    setError(null);
+  }, []);
+
+  return {
+    thumbnails,
+    loading,
+    error,
+    pageCount,
+    generateThumbnails,
+    clear,
+  };
+}
+
+export default usePdfPreview;
+```
+
+---
+
+File: `client/src/hooks/useDropzone.js`
+
+```javascript
+/**
+ * useDropzone Hook
+ *
+ * Thin wrapper around react-dropzone with our validation logic.
+ * Pre-configured for PDF-only uploads with proper error handling.
+ *
+ * Integrates with Jordan's UploadView component.
+ */
+
+import { useCallback } from 'react';
+import { useDropzone as useReactDropzone } from 'react-dropzone';
+import { validateFile, API_CONFIG } from '../api/client';
+
+/**
+ * Pre-configured dropzone for PDF uploads
+ * @param {Object} options
+ * @param {function(File): void} options.onFile - Callback when valid file is dropped
+ * @param {function(string): void} options.onError - Callback for validation errors
+ * @param {boolean} options.disabled - Disable dropzone
+ * @returns {Object} Dropzone props and state
+ */
+export function useDropzone({ onFile, onError, disabled = false }) {
+  const handleDrop = useCallback((acceptedFiles, rejectedFiles) => {
+    // Handle rejections from react-dropzone
+    if (rejectedFiles.length > 0) {
+      const rejection = rejectedFiles[0];
+      const errorCode = rejection.errors[0]?.code;
+
+      switch (errorCode) {
+        case 'file-too-large':
+          onError?.(`File exceeds ${API_CONFIG.MAX_FILE_SIZE / 1024 / 1024}MB limit`);
+          break;
+        case 'file-invalid-type':
+          onError?.('Only PDF files are accepted');
+          break;
+        case 'too-many-files':
+          onError?.('Please upload only one file');
+          break;
+        default:
+          onError?.('File rejected');
+      }
+      return;
+    }
+
+    // Double-check with our validation
+    const file = acceptedFiles[0];
+    if (!file) return;
+
+    const validation = validateFile(file);
+    if (!validation.valid) {
+      onError?.(validation.error);
+      return;
+    }
+
+    onFile?.(file);
+  }, [onFile, onError]);
+
+  const dropzone = useReactDropzone({
+    onDrop: handleDrop,
+    accept: {
+      'application/pdf': ['.pdf'],
+    },
+    maxSize: API_CONFIG.MAX_FILE_SIZE,
+    maxFiles: 1,
+    multiple: false,
+    disabled,
+  });
+
+  return {
+    ...dropzone,
+    // Convenience computed properties
+    isDragActive: dropzone.isDragActive,
+    isDisabled: disabled,
+  };
+}
+
+export default useDropzone;
+```
+
+---
+
+## 3. Types / JSDoc Definitions
+
+File: `client/src/types/api.js`
+
+```javascript
+/**
+ * Type definitions for PDF Tarot Reader API
+ *
+ * Using JSDoc for type safety without TypeScript.
+ * These types match the server's Zod schemas exactly.
+ */
+
+/**
+ * @typedef {'past' | 'present' | 'future'} CardPosition
+ */
+
+/**
+ * @typedef {Object} TarotCard
+ * @property {CardPosition} position - Card position in reading
+ * @property {string} name - Card name (e.g., "The Overdue Invoice")
+ * @property {string} meaning - Card interpretation text
+ */
+
+/**
+ * @typedef {Object} AnalysisResult
+ * @property {string} title - Extracted or inferred document title
+ * @property {string[]} keywords - Top extracted keywords (3-10)
+ * @property {string} aura - Assigned aura label
+ * @property {TarotCard[]} cards - Exactly 3 tarot cards
+ */
+
+/**
+ * @typedef {Object} ApiErrorResponse
+ * @property {string} message - Error message
+ * @property {string} [code] - Error code
+ * @property {Object} [details] - Additional error details
+ */
+
+/**
+ * Known aura types
+ * @typedef {'Focus Goblin' | 'Deadline Phantom' | 'Meeting Magnet' |
+ *           'Caffeine Elemental' | 'Scope Creep' | 'The Procrastinator' |
+ *           'Inbox Zero Hero' | 'Tab Hoarder'} AuraType
+ */
+
+/**
+ * Upload states for UI
+ * @typedef {'idle' | 'uploading' | 'analyzing' | 'success' | 'error'} AnalysisStatus
+ */
+
+/**
+ * Render states for UI
+ * @typedef {'idle' | 'rendering' | 'success' | 'error'} RenderStatus
+ */
+
+// Export empty object for module resolution
+export {};
+```
+
+---
+
+## 4. Error Handling Utilities
+
+File: `client/src/lib/errorBoundary.jsx`
+
+```jsx
+/**
+ * Error Boundary Component
+ *
+ * Catches React rendering errors and displays fallback UI.
+ * Logs errors for debugging without exposing internals to users.
+ */
+
+import { Component } from 'react';
+
+export class ErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error, errorInfo) {
+    // Log to console in development
+    console.error('ErrorBoundary caught:', error, errorInfo);
+
+    // In production, you'd send to error tracking service
+    // logErrorToService(error, errorInfo);
+  }
+
+  handleReset = () => {
+    this.setState({ hasError: false, error: null });
+    this.props.onReset?.();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      // Custom fallback UI
+      if (this.props.fallback) {
+        return this.props.fallback({
+          error: this.state.error,
+          reset: this.handleReset,
+        });
+      }
+
+      // Default fallback
+      return (
+        <div style={{ padding: '2rem', textAlign: 'center' }}>
+          <h2>Something went wrong</h2>
+          <p>Please try refreshing the page.</p>
+          <button onClick={this.handleReset}>Try Again</button>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
+export default ErrorBoundary;
+```
+
+---
+
+File: `client/src/lib/errorMessages.js`
+
+```javascript
+/**
+ * User-friendly error messages
+ *
+ * Centralized error message mapping for consistent UX.
+ */
+
+export const ERROR_MESSAGES = {
+  // File validation
+  FILE_TOO_LARGE: 'This PDF is too large. Please use a file under 10MB.',
+  INVALID_FILE_TYPE: 'Only PDF files are supported.',
+  FILE_EMPTY: 'This file appears to be empty.',
+  FILE_CORRUPTED: 'This PDF could not be read. It may be corrupted or encrypted.',
+
+  // Network
+  NETWORK_ERROR: 'Connection failed. Please check your internet and try again.',
+  TIMEOUT: 'The request took too long. Please try again.',
+
+  // Server
+  SERVER_ERROR: 'Something went wrong on our end. Please try again in a moment.',
+  RATE_LIMITED: 'Too many requests. Please wait a moment before trying again.',
+
+  // Analysis
+  ANALYSIS_FAILED: 'Could not analyze this PDF. Please try a different document.',
+  INVALID_RESPONSE: 'Received unexpected data from the server.',
+
+  // Render
+  RENDER_FAILED: 'Could not generate the PDF. Please try again.',
+
+  // Generic
+  UNKNOWN: 'An unexpected error occurred. Please try again.',
+};
+
+/**
+ * Get user-friendly error message
+ * @param {string} code - Error code
+ * @param {string} [fallback] - Fallback message
+ * @returns {string}
+ */
+export function getErrorMessage(code, fallback) {
+  return ERROR_MESSAGES[code] || fallback || ERROR_MESSAGES.UNKNOWN;
+}
+
+/**
+ * Convert HTTP status to error message
+ * @param {number} status
+ * @returns {string}
+ */
+export function getHttpErrorMessage(status) {
+  switch (status) {
+    case 400:
+      return ERROR_MESSAGES.INVALID_FILE_TYPE;
+    case 413:
+      return ERROR_MESSAGES.FILE_TOO_LARGE;
+    case 422:
+      return ERROR_MESSAGES.FILE_CORRUPTED;
+    case 429:
+      return ERROR_MESSAGES.RATE_LIMITED;
+    case 500:
+    case 502:
+    case 503:
+      return ERROR_MESSAGES.SERVER_ERROR;
+    default:
+      return ERROR_MESSAGES.UNKNOWN;
+  }
+}
+```
+
+---
+
+## 5. Integration with Jordan's Frontend Components
+
+### How hooks connect to components:
+
+```
+Jordan's Components          Sam's Hooks/Utilities
+─────────────────           ────────────────────
+UploadView.jsx       <──►   useDropzone()
+                            usePdfAnalysis()
+
+ReadingView.jsx      <──►   Analysis data from usePdfAnalysis
+                            usePdfPreview() for thumbnails
+
+ExportButton.jsx     <──►   usePdfRender()
+                            downloadBlob()
+
+PreviewStrip.jsx     <──►   usePdfPreview()
+
+TarotCard.jsx        <──►   Card data from AnalysisResult type
+AuraBadge.jsx        <──►   Aura string from AnalysisResult type
+```
+
+### Example integration in UploadView:
+
+```jsx
+// UploadView.jsx - Jordan's component using Sam's hooks
+import { usePdfAnalysis } from '../hooks/usePdfAnalysis';
+import { useDropzone } from '../hooks/useDropzone';
+
+function UploadView({ onAnalysisComplete }) {
+  const [analysis, { analyze, reset }] = usePdfAnalysis();
+
+  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+    onFile: analyze,
+    onError: (msg) => console.error(msg),
+    disabled: analysis.status === 'uploading' || analysis.status === 'analyzing',
+  });
+
+  // When analysis succeeds, pass data up
+  useEffect(() => {
+    if (analysis.status === 'success' && analysis.data) {
+      onAnalysisComplete(analysis.data, analysis.file);
+    }
+  }, [analysis.status]);
+
+  return (
+    <div {...getRootProps()}>
+      <input {...getInputProps()} />
+      {/* Jordan's UI... */}
+    </div>
+  );
+}
+```
+
+### Example integration in ExportButton:
+
+```jsx
+// ExportButton.jsx - Jordan's component using Sam's hooks
+import { usePdfRender } from '../hooks/usePdfRender';
+
+function ExportButton({ file, analysis, disabled }) {
+  const [render, { render: startRender }] = usePdfRender();
+
+  const handleClick = () => {
+    if (!disabled && file && analysis) {
+      startRender(file, analysis);
+    }
+  };
+
+  return (
+    <button
+      onClick={handleClick}
+      disabled={disabled || render.status === 'rendering'}
+    >
+      {render.status === 'rendering' ? 'Creating PDF...' : 'Export PDF'}
+    </button>
+  );
+}
+```
+
+---
+
+## 6. Data Flow Diagram
+
+```
+User drops PDF
+      │
+      ▼
+┌─────────────────┐
+│  useDropzone()  │──► validateFile() ──► onError (if invalid)
+└────────┬────────┘
+         │ valid file
+         ▼
+┌─────────────────────┐
+│  usePdfAnalysis()   │
+│  ├─ analyze(file)   │──► POST /api/analyze
+│  ├─ status          │
+│  ├─ progress        │
+│  └─ data ───────────┼──────────────────────┐
+└─────────────────────┘                      │
+                                             │
+         ┌───────────────────────────────────┘
+         │ AnalysisResult
+         ▼
+┌─────────────────────┐
+│  ReadingView        │◄── Jordan's component
+│  (displays cards)   │
+└────────┬────────────┘
+         │ user clicks export
+         ▼
+┌─────────────────────┐
+│  usePdfRender()     │
+│  ├─ render(file,    │──► POST /api/render
+│  │    analysis)     │
+│  └─ status ─────────┼──► downloadBlob()
+└─────────────────────┘
+```
+
+---
+
+## 7. Critical Implementation Notes
+
+### File Retention
+The original File object MUST be retained in client state until render is complete.
+The server discards files immediately after each request (stateless design).
+This is why `usePdfAnalysis` exposes the `file` in its state.
+
+### Request Cancellation
+All hooks use AbortController to cancel in-flight requests when:
+- Component unmounts
+- User starts a new operation
+- User explicitly cancels
+
+This prevents memory leaks and race conditions.
+
+### Error Recovery
+Every hook provides a `retry` or `reset` action. Jordan's components should
+always provide a path back to a working state after errors.
+
+### Type Safety
+JSDoc types in `types/api.js` match server's Zod schemas. If the server
+schemas change, update these definitions to catch integration errors early.
+
+### Memory Management
+- `usePdfPreview` destroys PDF documents on cleanup
+- `usePdfRender` revokes blob URLs after download
+- No persistent caching to keep memory footprint minimal
+
+---
+
+## 8. File Manifest
+
+```
+client/src/
+├── api/
+│   └── client.js           # API client with validation
+├── hooks/
+│   ├── usePdfAnalysis.js   # Analysis workflow hook
+│   ├── usePdfRender.js     # Render workflow hook
+│   ├── usePdfPreview.js    # Thumbnail generation hook
+│   └── useDropzone.js      # Configured dropzone hook
+├── lib/
+│   ├── errorBoundary.jsx   # React error boundary
+│   └── errorMessages.js    # User-friendly error messages
+└── types/
+    └── api.js              # JSDoc type definitions
+```
+
+All code is stateless, defensive, and ready for integration with Jordan's
+animated frontend components. Every edge case I could think of is handled.

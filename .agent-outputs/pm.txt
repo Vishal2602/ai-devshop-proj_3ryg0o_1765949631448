@@ -1,0 +1,47 @@
+PM KEY DECISIONS - PDF Tarot Reading App
+=========================================
+
+PROJECT SCOPE LOCKED
+- MVP: Upload PDF → Analyze → Display Reading → Export Merged PDF
+- No user accounts, no file storage, no LLM (rules-based generation)
+- Stateless API design as specified
+
+MILESTONE BREAKDOWN (5 total)
+1. Project Setup & Basic Upload
+2. PDF Analysis Backend (text extraction, keyword logic, card generation)
+3. Reading Display Frontend (animations, card layout)
+4. PDF Render & Export (cover page generation, merge)
+5. Polish & Optimization
+
+TECH STACK CONFIRMED
+- Frontend: React + Vite, Framer Motion, react-dropzone, pdfjs-dist
+- Backend: Node + Express, multer, pdf-lib, pdf-parse, zod
+- No database needed (stateless)
+
+API ENDPOINTS
+- POST /api/analyze → returns {title, keywords, aura, cards}
+- POST /api/render → returns merged PDF bytes
+
+ANIMATION SPECS (per client)
+- Card entrance: 240ms, easeOut
+- Card flip: 500-650ms spring, rotateY with perspective
+- Hover: 1.02 scale, 120ms
+- Use AnimatePresence for page transitions
+- Use layoutId for stacked→spread card animation
+
+AURA LABELS POOL
+- Focus Goblin
+- Deadline Phantom
+- Meeting Magnet
+- (Additional to be defined in implementation)
+
+CERTIFICATION STAMPS
+- "Certified Chaotic Neutral"
+- (Additional options TBD)
+
+RISK NOTES
+- pdf-parse may struggle with scanned/image PDFs
+- Complex PDF layouts may not merge cleanly
+- Keep first-page sizing adaptive to original PDF dimensions
+
+SUCCESS = User completes upload→reading→export in <30s with delightful animations
